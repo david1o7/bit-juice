@@ -16,7 +16,9 @@
 #include <getopt.h>
 #include <fcntl.h>
 #include <sys/epoll.h>
+#include <limits.h>
 
+#define MAX_FILE_SIZE (1024 * 1024)
 #define THREAD_POOL_SIZE 8
 #define QUEUE_SIZE 128
 #define QUEUE_MASK (QUEUE_SIZE - 1)
@@ -90,6 +92,7 @@ int main(void) {
 
     if (set_nonblocking(server_fd) < 0){
         perror("set_nonblocking");
+        free(g_doc_root);
         close(server_fd);
         return 1;
     }
@@ -97,6 +100,7 @@ int main(void) {
     int epfd = epoll_create1(0);
     if (epfd < 0){
         perror("epoll_create1");
+        free(g_doc_root);
         close(server_fd);
         return 1;
     }
@@ -108,6 +112,7 @@ int main(void) {
 
     if (epoll_ctl(epfd, EPOLL_CTL_ADD, server_fd, &ev) < 0){
         perror("epoll_ctl");
+        free(g_doc_root);
         close(server_fd);
         return 1;
     }
@@ -149,7 +154,7 @@ int main(void) {
 
                 connection_t *c = calloc(1, sizeof(*c));
                 if (!c){
-                    close(server_fd);
+                    close(cfd);
                     continue;
                 }
 
@@ -163,8 +168,8 @@ int main(void) {
 
                 if (epoll_ctl(epfd, EPOLL_CTL_ADD, cfd, &cfd_ev) < 0){
                     perror("epoll_ctl ADD client");
-                    free(c);
                     close(cfd);
+                    free(c);
                     continue;
                 }
 
@@ -182,14 +187,16 @@ int main(void) {
                 printf("[fd=%d] hangup/error\n", fd);
                 epoll_ctl(epfd, EPOLL_CTL_DEL, fd, NULL);
                 close(fd);
+                free(c);
                 continue;
             }
 
             if (what & EPOLLIN){
                 if (c->len > RECV_BUF_SIZE - 1){
                     printf("[fd= %d] Snprintf error, client closed\n", fd);
-                    free(c);
+                    epoll_ctl(epfd, EPOLL_CTL_DEL, fd, NULL);
                     close(fd);
+                    free(c);
                     continue;
                 }
 
@@ -200,17 +207,17 @@ int main(void) {
                         continue;
                     }
                     perror("recv");
-                    free(c);
                     epoll_ctl(epfd, EPOLL_CTL_DEL, fd, NULL);
+                    free(c);
                     close(fd);
                     continue;
                 }
 
                 if (r == 0){
                     printf("[fd= %d] client closed\n", fd);
-                    free(c);
                     epoll_ctl(epfd, EPOLL_CTL_DEL, fd, NULL);
                     close(fd);
+                    free(c);
                     continue;
                 }
 
@@ -221,70 +228,96 @@ int main(void) {
                     continue;
                 }
 
-                printf("fd=%d full headers:\n%s\n", fd, c->buf);
-
                 char method[16];
                 char path[256];
-
-                const char *status;
-                const char *body;
-
                 if (!parse_req_line(c->buf, method, sizeof(method), path, sizeof(path))){
-                    status = "HTTP/1.1 400 Bad Request";
-                    body = "Bad Request\n";
-                    } else if (strcmp(method, "GET") != 0) {
-                        status = "HTTP/1.1 405 Method Not Allowed";
-                        body = "Method Not Allowed\n";
-                    } else if (strcmp(path, "/") == 0 || strcmp(path, "/home") == 0) {
-                        status = "HTTP/1.1 200 OK";
-                        body = "Home page (epoll)\n";
-                    } else if (strcmp(path, "/about") == 0) {
-                        status = "HTTP/1.1 200 OK";
-                        body = "About page (epoll)\n";
-                    } else {
-                        status = "HTTP/1.1 404 Not Found";
-                        body = "Not Found\n";
-                    }
-
-                char resp[1024];
-
-                int s = snprintf(resp, sizeof(resp), 
-                    "%s\r\n"
-                    "Content-Type: text/plain\r\n"
-                    "Content-Length: %zu\r\n"
-                    "Connection: close\r\n"
-                    "\r\n"
-                    "%s\n",
-                    status,strlen(body), body
-                );
-
-                if (s < 0 || s >= (int)sizeof(resp)){
-                    printf("[fd= %d] Snprintf error or response size larger than allocated buffer size\n", fd);
-                    epoll_ctl(epfd, EPOLL_CTL_DEL, fd, NULL);
+                    epoll_send(fd, 400);
                     close(fd);
                     free(c);
                     continue;
-                }
 
-                size_t len = strlen(resp);
-                size_t sent = 0;
+                } else if (strcmp(method, "GET") != 0){
+                    epoll_send(fd, 405);
+                    close(fd);
+                    free(c);
+                    continue;
+                }else {
 
-                while (sent < len){
-                    ssize_t n = send(fd, resp + sent, len - sent, 0);
-                    if (n < 0){
-                        if (errno == EAGAIN || errno == EWOULDBLOCK){
-                            printf("[fd=%d] socket not ready to write yet\n", fd);
-                            break;
+                    char safe_path[4096];
+                    int st = 200;
+
+                    if (build_safe_path(path, safe_path, sizeof(safe_path), &st) != 0) {
+                        epoll_send(fd, st);
+                        close(fd);
+                        free(c);
+                        continue;
+                    } else {
+                        FILE *f = fopen(safe_path, "rb");
+                        if (!f) {
+                            epoll_send(fd, 500);
+                            close(fd);
+                            free(c);
+                            continue;
+                        } else {
+                            fseek(f, 0, SEEK_END);
+                            long fsz = ftell(f);
+                            fseek(f, 0, SEEK_SET);
+
+                            if (fsz < 0 || fsz > MAX_FILE_SIZE) { 
+                                fclose(f);
+                                epoll_send(fd, 413);
+                                close(fd);
+                                free(c);
+                                continue;
+                            } else {
+                                char *file_buf = malloc((size_t)fsz);
+                                if (!file_buf) {
+                                    fclose(f);
+                                    epoll_send(fd, 500);
+                                    close(fd);
+                                    free(c);
+                                    continue;
+                                } else {
+                                    if (fread(file_buf, 1, (size_t)fsz, f) != (size_t)fsz) {
+                                        free(file_buf);
+                                        fclose(f);
+                                        epoll_send(fd, 500);
+                                        close(fd);
+                                        free(c);
+                                        continue;
+                                    } else {
+                                        fclose(f);
+
+                                        char header[512];
+                                        int hlen = snprintf(header, sizeof(header),
+                                            "HTTP/1.1 200 OK\r\n"
+                                            "Content-Type: %s\r\n"
+                                            "Content-Length: %ld\r\n"
+                                            "Connection: close\r\n"
+                                            "\r\n",
+                                            content_type(safe_path), fsz);
+
+                                        size_t sent = 0;
+                                        while (sent < (size_t)hlen) {
+                                            ssize_t n = send(fd, header + sent, (size_t)hlen - sent, 0);
+                                            if (n < 0) break;
+                                            sent += (size_t)n;
+                                        }
+
+                                        sent = 0;
+                                        while (sent < (size_t)fsz) {
+                                            ssize_t n = send(fd, file_buf + sent, (size_t)fsz - sent, 0);
+                                            if (n < 0) break;
+                                            sent += (size_t)n;
+                                        }
+
+                                        free(file_buf);
+                                    }
+                                }
+                            }
                         }
-                        if (errno == EPIPE || errno == ECONNRESET){
-                            break;
-                        }
-                        perror("send");
-                        break;
                     }
-                    sent += (size_t)n;
                 }
-
                 epoll_ctl(epfd, EPOLL_CTL_DEL, fd, NULL);
                 close(fd);
                 free(c);
@@ -293,6 +326,7 @@ int main(void) {
     }
     printf("Shutting down\n");
     close(epfd);
+    free(g_doc_root);
     close(server_fd);
     return 0;
 }
