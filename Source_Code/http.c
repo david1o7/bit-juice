@@ -81,3 +81,30 @@ int build_safe_path(const char *url_path, char *out, size_t out_sz, int *http_st
     *http_status = 200;
     return 0;
 }
+
+int build_simple_response(int status, char *out, size_t out_sz, size_t *out_len) {
+    const char *line;
+    const char *body;
+
+    switch (status) {
+        case 400: line = "HTTP/1.1 400 Bad Request"; body = "Bad Request\n"; break;
+        case 404: line = "HTTP/1.1 404 Not Found"; body = "Not Found\n"; break;
+        case 405: line = "HTTP/1.1 405 Method Not Allowed"; body = "Method Not Allowed\n"; break;
+        case 413: line = "HTTP/1.1 413 Content Too Large"; body = "Content Too Large\n"; break;
+        case 414: line = "HTTP/1.1 414 URI Too Long"; body = "URI Too Long\n"; break;
+        default:  line = "HTTP/1.1 500 Internal Server Error"; body = "Internal Server Error\n"; break;
+    }
+
+    int n = snprintf(out, out_sz,
+        "%s\r\n"
+        "Content-Type: text/plain\r\n"
+        "Content-Length: %zu\r\n"
+        "Connection: close\r\n"
+        "\r\n"
+        "%s",
+        line, strlen(body), body);
+
+    if (n < 0 || (size_t)n >= out_sz) return -1;
+    *out_len = (size_t)n;
+    return 0;
+}

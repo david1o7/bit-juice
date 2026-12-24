@@ -2,7 +2,7 @@ CC = gcc
 CFLAGS = -Wall -Wextra -g -pthread -I../Header_files
 LDFLAGS = -pthread
 
-SRCS = main.c server.c http.c
+SRCS = main.c server.c http.c connection.c
 OBJS = $(SRCS:.c=.o)
 TARGET = http_server
 
