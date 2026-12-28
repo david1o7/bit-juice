@@ -18,6 +18,7 @@
 #define MAX_FILE_SIZE (1024 * 1024)
 #define RECV_BUF_SIZE 4096
 #define MAX_EVENTS 64
+#define _GNU_SOURCE
 
 volatile sig_atomic_t running = 1;
 volatile int localfd = -1;
@@ -45,6 +46,13 @@ int parse_req_line(const char *buf, char *method, size_t method_sz, char *path, 
     return 1;
 }
 
+static int want_keep_alive(const char *req) {
+    if (strcasestr(req, "Connection: close") != NULL) {
+        return 0;
+    }
+    return 1; 
+}
+
 static int set_nonblocking(int fd) {
     int flags = fcntl(fd, F_GETFL, 0);
     if (flags == -1) return -1;
@@ -56,13 +64,17 @@ static void handle_client_request(int epfd, connection_t *c) {
     char stack_resp[1024];
     size_t resp_len = 0;
 
+    c->keep_alive = want_keep_alive(c->recv_buf);
+
     if (!parse_req_line(c->recv_buf, method, sizeof(method), path, sizeof(path))) {
+        c->keep_alive = 0;
         build_simple_response(400, stack_resp, sizeof(stack_resp), &resp_len);
         conn_start_response(epfd, c, stack_resp, resp_len);
         return;
     }
 
     if (strcmp(method, "GET") != 0) {
+        c->keep_alive = 0;
         build_simple_response(405, stack_resp, sizeof(stack_resp), &resp_len);
         conn_start_response(epfd, c, stack_resp, resp_len);
         return;
@@ -71,6 +83,7 @@ static void handle_client_request(int epfd, connection_t *c) {
     char safe_path[4096];
     int st = 200;
     if (build_safe_path(path, safe_path, sizeof(safe_path), &st) != 0) {
+        c->keep_alive = 0;
         build_simple_response(st, stack_resp, sizeof(stack_resp), &resp_len);
         conn_start_response(epfd, c, stack_resp, resp_len);
         return;
@@ -78,6 +91,7 @@ static void handle_client_request(int epfd, connection_t *c) {
 
     FILE *f = fopen(safe_path, "rb");
     if (!f) {
+        c->keep_alive = 0;
         build_simple_response(404, stack_resp, sizeof(stack_resp), &resp_len);
         conn_start_response(epfd, c, stack_resp, resp_len);
         return;
@@ -86,6 +100,7 @@ static void handle_client_request(int epfd, connection_t *c) {
     struct stat file_stat;
     if (fstat(fileno(f), &file_stat) < 0 || !S_ISREG(file_stat.st_mode)) {
         fclose(f);
+        c->keep_alive = 0;
         build_simple_response(404, stack_resp, sizeof(stack_resp), &resp_len);
         conn_start_response(epfd, c, stack_resp, resp_len);
         return;
@@ -93,6 +108,7 @@ static void handle_client_request(int epfd, connection_t *c) {
 
     if (file_stat.st_size < 0 || file_stat.st_size > MAX_FILE_SIZE) {
         fclose(f);
+        c->keep_alive = 0;
         build_simple_response(413, stack_resp, sizeof(stack_resp), &resp_len);
         conn_start_response(epfd, c, stack_resp, resp_len);
         return;
@@ -104,9 +120,11 @@ static void handle_client_request(int epfd, connection_t *c) {
         "HTTP/1.1 200 OK\r\n"
         "Content-Type: %s\r\n"
         "Content-Length: %zu\r\n"
-        "Connection: close\r\n"
+        "Connection: %s\r\n"
         "\r\n",
-        content_type(safe_path), fsz);
+        content_type(safe_path),
+        fsz,
+        c->keep_alive ? "keep-alive" : "close");
 
     if (hlen < 0 || hlen >= (int)sizeof(header)) {
         fclose(f);
@@ -118,6 +136,7 @@ static void handle_client_request(int epfd, connection_t *c) {
     char *full = malloc(total);
     if (!full) {
         fclose(f);
+        c->keep_alive = 0;
         build_simple_response(500, stack_resp, sizeof(stack_resp), &resp_len);
         conn_start_response(epfd, c, stack_resp, resp_len);
         return;
@@ -128,6 +147,7 @@ static void handle_client_request(int epfd, connection_t *c) {
     if (fsz > 0 && fread(full + hlen, 1, fsz, f) != fsz) {
         free(full);
         fclose(f);
+        c->keep_alive = 0;
         build_simple_response(500, stack_resp, sizeof(stack_resp), &resp_len);
         conn_start_response(epfd, c, stack_resp, resp_len);
         return;
@@ -135,11 +155,12 @@ static void handle_client_request(int epfd, connection_t *c) {
     fclose(f);
 
     if (conn_start_response(epfd, c, full, total) < 0) {
+        free(full);
         conn_close(epfd, c);
+        return;
     }
-    free(full);
+    free(full); /* conn_start_response copied the bytes */
 }
-
 int main(void) {
     signal(SIGINT, handle_sig);
     signal(SIGTERM, handle_sig);
@@ -202,7 +223,6 @@ int main(void) {
         }
 
         for (int i = 0; i < n; i++) {
-            /* 1. Accept incoming client connections */
             if (events[i].data.ptr == &server_fd) {
                 for (;;) {
                     struct sockaddr_in addr;
@@ -227,8 +247,12 @@ int main(void) {
                         close(cfd);
                         continue;
                     }
+                    
                     c->fd = cfd;
                     c->state = CONN_READING;
+                    c->recv_len = 0;
+                    c->send_buf = NULL;
+                    c->keep_alive = 0;
 
                     struct epoll_event cfd_ev;
                     memset(&cfd_ev, 0, sizeof(cfd_ev));
@@ -247,7 +271,6 @@ int main(void) {
                 continue;
             }
 
-            /* 2. Handle active client connection events */
             connection_t *c = events[i].data.ptr;
             uint32_t what = events[i].events;
 
@@ -260,6 +283,7 @@ int main(void) {
                 if (c->recv_len >= RECV_BUF_SIZE - 1) {
                     char resp[256];
                     size_t rlen = 0;
+                    c->keep_alive = 0;
                     if (build_simple_response(413, resp, sizeof(resp), &rlen) == 0)
                         conn_start_response(epfd, c, resp, rlen);
                     else

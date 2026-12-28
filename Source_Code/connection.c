@@ -49,18 +49,30 @@ int conn_on_writable(int epfd, connection_t *c) {
                          0);
         if (n < 0) {
             if (errno == EAGAIN || errno == EWOULDBLOCK) {
-                return 1; /* wait for next EPOLLOUT */
+                return 1; 
             }
-            /* peer gone or real error */
             conn_close(epfd, c);
             return 0;
         }
         c->send_off += (size_t)n;
     }
 
-    /* fully sent — Connection: close for this step */
-    conn_close(epfd, c);
-    return 0;
+    free(c->send_buf);
+    c->send_buf = NULL;
+    c->send_len = 0;
+    c->send_off = 0;
+
+    if (!c->keep_alive) {
+        conn_close(epfd, c);
+        return 0;
+    }
+
+    c->recv_len = 0;
+    c->recv_buf[0] = '\0';
+    c->state = CONN_READING;
+    c->keep_alive = 0;
+    conn_arm_read(epfd, c);
+    return 1;
 }
 
 int conn_start_response(int epfd, connection_t *c,
