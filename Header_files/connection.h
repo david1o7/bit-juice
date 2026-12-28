@@ -21,6 +21,8 @@ typedef struct {
     char *send_buf;
     size_t send_len;
     size_t send_off;
+
+    int keep_alive;
 } connection_t;
 
 void conn_arm_read(int epfd, connection_t *c);
@@ -31,7 +33,6 @@ void conn_close(int epfd, connection_t *c);
 int conn_on_writable(int epfd, connection_t *c);
 
 /* prepare full response, switch to WRITING, arm EPOLLOUT */
-int conn_start_response(int epfd, connection_t *c,
-                        const char *data, size_t len);
+int conn_start_response(int epfd, connection_t *c, const char *data, size_t len);
 
 #endif
