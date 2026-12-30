@@ -1,6 +1,9 @@
+#define _GNU_SOURCE
+
 #include "../Header_files/http.h"
 #include "../Header_files/server.h"
 #include "../Header_files/connection.h"
+#include "../Header_files/file_cache.h"
 
 #include <arpa/inet.h>
 #include <errno.h>
@@ -18,18 +21,18 @@
 #define MAX_FILE_SIZE (1024 * 1024)
 #define RECV_BUF_SIZE 4096
 #define MAX_EVENTS 64
-#define _GNU_SOURCE
 
 volatile sig_atomic_t running = 1;
 volatile int localfd = -1;
 
+static file_cache_t g_cache;
 int PORT = 8080;
 char *g_doc_root = NULL;
+int g_verbose = 0; /* default quiet — good for wrk */
 
 void handle_sig(int val) {
     (void)val;
     running = 0;
-
     if (localfd != -1) {
         shutdown(localfd, SHUT_RDWR);
     }
@@ -37,7 +40,9 @@ void handle_sig(int val) {
 
 int parse_req_line(const char *buf, char *method, size_t method_sz, char *path, size_t path_sz) {
     if (method_sz < 16 || path_sz < 256) {
-        fprintf(stderr, "parse_req_line: buffer sizes too small\n");
+        if (g_verbose) {
+            fprintf(stderr, "parse_req_line: buffer sizes too small\n");
+        }
         return 0;
     }
     if (sscanf(buf, "%15s %255s", method, path) < 2) {
@@ -50,13 +55,20 @@ static int want_keep_alive(const char *req) {
     if (strcasestr(req, "Connection: close") != NULL) {
         return 0;
     }
-    return 1; 
+    return 1;
 }
 
 static int set_nonblocking(int fd) {
     int flags = fcntl(fd, F_GETFL, 0);
     if (flags == -1) return -1;
     return fcntl(fd, F_SETFL, flags | O_NONBLOCK);
+}
+
+static const char *cache_key_for_url(const char *url_path) {
+    if (strcmp(url_path, "/") == 0) {
+        return "/index.html";
+    }
+    return url_path;
 }
 
 static void handle_client_request(int epfd, connection_t *c) {
@@ -80,6 +92,59 @@ static void handle_client_request(int epfd, connection_t *c) {
         return;
     }
 
+    const char *key = cache_key_for_url(path);
+
+    /* ----- CACHE HIT: no disk ----- */
+    const cache_entry_t *ent = cache_get(&g_cache, key);
+    if (ent != NULL) {
+        if (g_verbose) {
+            printf("cache HIT %s (%zu bytes)\n", key, ent->body_len);
+        }
+
+        char header[512];
+        int hlen = snprintf(header, sizeof(header),
+            "HTTP/1.1 200 OK\r\n"
+            "Content-Type: %s\r\n"
+            "Content-Length: %zu\r\n"
+            "Connection: %s\r\n"
+            "\r\n",
+            ent->content_type,
+            ent->body_len,
+            c->keep_alive ? "keep-alive" : "close");
+
+        if (hlen < 0 || hlen >= (int)sizeof(header)) {
+            conn_close(epfd, c);
+            return;
+        }
+
+        size_t total = (size_t)hlen + ent->body_len;
+        char *full = malloc(total);
+        if (!full) {
+            c->keep_alive = 0;
+            build_simple_response(500, stack_resp, sizeof(stack_resp), &resp_len);
+            conn_start_response(epfd, c, stack_resp, resp_len);
+            return;
+        }
+
+        memcpy(full, header, (size_t)hlen);
+        if (ent->body_len > 0) {
+            memcpy(full + hlen, ent->body, ent->body_len);
+        }
+
+        if (conn_start_response(epfd, c, full, total) < 0) {
+            free(full);
+            conn_close(epfd, c);
+            return;
+        }
+        free(full);
+        return;
+    }
+
+    if (g_verbose) {
+        printf("cache MISS %s\n", key);
+    }
+
+    /* ----- CACHE MISS: disk, then put ----- */
     char safe_path[4096];
     int st = 200;
     if (build_safe_path(path, safe_path, sizeof(safe_path), &st) != 0) {
@@ -115,37 +180,9 @@ static void handle_client_request(int epfd, connection_t *c) {
     }
 
     size_t fsz = (size_t)file_stat.st_size;
-    char header[512];
-    int hlen = snprintf(header, sizeof(header),
-        "HTTP/1.1 200 OK\r\n"
-        "Content-Type: %s\r\n"
-        "Content-Length: %zu\r\n"
-        "Connection: %s\r\n"
-        "\r\n",
-        content_type(safe_path),
-        fsz,
-        c->keep_alive ? "keep-alive" : "close");
-
-    if (hlen < 0 || hlen >= (int)sizeof(header)) {
-        fclose(f);
-        conn_close(epfd, c);
-        return;
-    }
-
-    size_t total = (size_t)hlen + fsz;
-    char *full = malloc(total);
-    if (!full) {
-        fclose(f);
-        c->keep_alive = 0;
-        build_simple_response(500, stack_resp, sizeof(stack_resp), &resp_len);
-        conn_start_response(epfd, c, stack_resp, resp_len);
-        return;
-    }
-
-    memcpy(full, header, (size_t)hlen);
-
-    if (fsz > 0 && fread(full + hlen, 1, fsz, f) != fsz) {
-        free(full);
+    char *file_buf = malloc(fsz ? fsz : 1);
+    if (!file_buf || (fsz > 0 && fread(file_buf, 1, fsz, f) != fsz)) {
+        free(file_buf);
         fclose(f);
         c->keep_alive = 0;
         build_simple_response(500, stack_resp, sizeof(stack_resp), &resp_len);
@@ -154,14 +191,61 @@ static void handle_client_request(int epfd, connection_t *c) {
     }
     fclose(f);
 
+    const char *ctype = content_type(safe_path);
+    if (cache_put(&g_cache, key, file_buf, fsz, ctype) == 0) {
+        if (g_verbose) {
+            printf("cache PUT %s (%zu bytes)\n", key, fsz);
+        }
+    }
+
+    char header[512];
+    int hlen = snprintf(header, sizeof(header),
+        "HTTP/1.1 200 OK\r\n"
+        "Content-Type: %s\r\n"
+        "Content-Length: %zu\r\n"
+        "Connection: %s\r\n"
+        "\r\n",
+        ctype,
+        fsz,
+        c->keep_alive ? "keep-alive" : "close");
+
+    if (hlen < 0 || hlen >= (int)sizeof(header)) {
+        free(file_buf);
+        conn_close(epfd, c);
+        return;
+    }
+
+    size_t total = (size_t)hlen + fsz;
+    char *full = malloc(total);
+    if (!full) {
+        free(file_buf);
+        c->keep_alive = 0;
+        build_simple_response(500, stack_resp, sizeof(stack_resp), &resp_len);
+        conn_start_response(epfd, c, stack_resp, resp_len);
+        return;
+    }
+
+    memcpy(full, header, (size_t)hlen);
+    if (fsz > 0) {
+        memcpy(full + hlen, file_buf, fsz);
+    }
+    free(file_buf);
+
     if (conn_start_response(epfd, c, full, total) < 0) {
         free(full);
         conn_close(epfd, c);
         return;
     }
-    free(full); /* conn_start_response copied the bytes */
+    free(full);
 }
-int main(void) {
+
+int main(int argc, char *argv[]) {
+    for (int i = 1; i < argc; i++) {
+        if (strcmp(argv[i], "-v") == 0 || strcmp(argv[i], "--verbose") == 0) {
+            g_verbose = 1;
+        }
+    }
+
     signal(SIGINT, handle_sig);
     signal(SIGTERM, handle_sig);
     signal(SIGPIPE, SIG_IGN);
@@ -179,11 +263,16 @@ int main(void) {
         return 1;
     }
 
-    printf("serving from %s\n", g_doc_root);
+    cache_init(&g_cache);
+
+    if (g_verbose) {
+        printf("serving from %s\n", g_doc_root);
+    }
     localfd = server_fd;
 
     if (set_nonblocking(server_fd) < 0) {
         perror("set_nonblocking");
+        cache_free(&g_cache);
         free(g_doc_root);
         close(server_fd);
         return 1;
@@ -192,6 +281,7 @@ int main(void) {
     int epfd = epoll_create1(0);
     if (epfd < 0) {
         perror("epoll_create1");
+        cache_free(&g_cache);
         free(g_doc_root);
         close(server_fd);
         return 1;
@@ -205,12 +295,14 @@ int main(void) {
     if (epoll_ctl(epfd, EPOLL_CTL_ADD, server_fd, &ev) < 0) {
         perror("epoll_ctl");
         close(epfd);
+        cache_free(&g_cache);
         free(g_doc_root);
         close(server_fd);
         return 1;
     }
 
-    printf("server listening on port %d...\n", PORT);
+    printf("server listening on port %d%s\n",
+           PORT, g_verbose ? " (verbose)" : "");
 
     struct epoll_event events[MAX_EVENTS];
 
@@ -247,7 +339,7 @@ int main(void) {
                         close(cfd);
                         continue;
                     }
-                    
+
                     c->fd = cfd;
                     c->state = CONN_READING;
                     c->recv_len = 0;
@@ -266,7 +358,10 @@ int main(void) {
                         continue;
                     }
 
-                    printf("accepted [fd=%d] from %s\n", cfd, inet_ntoa(addr.sin_addr));
+                    if (g_verbose) {
+                        printf("accepted [fd=%d] from %s\n",
+                               cfd, inet_ntoa(addr.sin_addr));
+                    }
                 }
                 continue;
             }
@@ -325,6 +420,7 @@ int main(void) {
     }
 
     printf("Shutting down\n");
+    cache_free(&g_cache);
     close(epfd);
     free(g_doc_root);
     close(server_fd);
